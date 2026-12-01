@@ -21,6 +21,16 @@ sbatch --dependency=afterok:$J --export=ALL,YOLO_CMD=yolo-shared,YOLO_SIZE=s,PER
 
 ## Reproduce
 
+Statistics, tables, Figures 4-7 and every number the paper quotes, from the runs above (CPU only):
+
 ```bash
-uv run python research/scripts/replay_paper.py --data-dir $DATA             # paper answers through agml-full-v1: scores unchanged
+bash research/scripts/paper/reproduce.sh                                    # writes research/paper/, compares with the paper
+AGML_BENCH_SEEDS=<Exp. 1 runs> AGML_BENCH_EXP24=<Exp. 2-4 runs> \
+  AGML_BENCH_BASELINES=<baseline runs> AGML_BENCH_YOLO=<YOLO runs> bash research/scripts/paper/reproduce.sh
+```
+
+Paper answers through `agml-full-v1` (scores unchanged):
+
+```bash
+uv run python research/scripts/replay_paper.py --data-dir $DATA
 ```
