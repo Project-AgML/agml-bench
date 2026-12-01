@@ -78,22 +78,46 @@ my-org/My-VLM:
   bbox_key_format: {bbox_2d: xyxy_px}   # other box keys: xyxy_1000 | xyxy_px
 ```
 
-Your own method:
+Custom model (any model or pipeline that is not a VLM behind an OpenAI-compatible API, e.g. a CNN classifier):
 
 ```bash
-uv run agml-bench eval run --method mypkg.methods:MyMethod --data-dir $DATA
+uv run agml-bench eval run --method mypkg.models:MyClassifier --data-dir $DATA
 ```
 
 ```python
 from agml_bench.eval import Benchmark, EvalItem, Method
+from PIL import Image
 
-class MyMethod(Method):
-    name = "my-method"
+class MyClassifier(Method):
+    """Wraps your model. predict() gets one question and returns the answer as text."""
+    name = "my-classifier"
+
+    async def setup(self):
+        self.model = load_my_model()                     # your code
+
     async def predict(self, item: EvalItem) -> str:
-        ...  # item.images, item.prompt, item.choices, item.task, item.format
+        image = Image.open(item.images[0])
+        if item.choices:                                 # multiple choice: return one of the options
+            return max(item.choices, key=lambda c: self.model.score(image, c))
+        return self.model.predict_label(image)           # open-ended: return a class name
 
-res = Benchmark(DATA, bench="agml-full-v1", tasks=["classification"]).run(MyMethod(), out_dir="runs/my-method")
+res = Benchmark(DATA, bench="agml-full-v1", tasks=["classification"]).run(
+    MyClassifier(), out_dir="runs/my-classifier")
 res.metrics
+```
+
+```text
+item.images        image paths
+item.prompt        question text as shown to the VLMs
+item.task          classification | detection | segmentation | image_text_to_text
+item.format        mcqa_within | mcqa_across | oeq (classification), grounding (detection, segmentation), native (VQA)
+item.choices       options (multiple choice)
+item.class_names   dataset classes
+
+classification     one of item.choices, or a class name (open-ended)
+detection          '[{"box_2d": [y1, x1, y2, x2], "label": "..."}]'   coordinates 0-1000
+segmentation       same as detection
+image_text_to_text option letter(s), yes/no, a number or text, per item.qa_format
 ```
 
 ## Options
