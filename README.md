@@ -20,7 +20,9 @@ uv tool install vllm          # to serve models with --model
 Without a clone:
 
 ```bash
-uv tool install "agml-bench[viz]"        # or: pip install "agml-bench[viz]"
+uv tool install "agml-bench[viz]"   # CLI in its own env
+pipx install "agml-bench[viz]"       # same, with pipx
+pip install "agml-bench[viz]"        # into the current env, for the Python API
 agml-bench bench list
 ```
 
