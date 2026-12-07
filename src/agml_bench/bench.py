@@ -9,11 +9,16 @@ their pinned revisions.
     benchmarks/<name>/items.jsonl.gz     frozen EvalItems (image paths relative to the data dir)
     benchmarks/<name>/manifests.json.gz  {dataset: manifest + the catalog fields needed to download it}
     benchmarks/<name>/config.yaml        sampling config the manifests were drawn with (overrides used when extracting)
+    benchmarks/<name>/spec.yaml          custom benchmarks only: the spec it was created from (agml-bench bench create)
+
+Built-in bundles ship with the package. Custom ones (agml-bench bench create) live in ./benchmarks or a folder on
+AGML_BENCH_PATH, and can also be named by their path.
 """
 
 import gzip
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -70,6 +75,10 @@ class Bundle:
         """Datasets whose source repo is gone, {dataset: notice}. They stay in the benchmark (a local copy is still
         evaluated); without one their items are skipped."""
         return {u["dataset"]: f"{u['reason']} ({u['date']})" for u in self.spec.get("unavailable", [])}
+
+    @property
+    def builtin(self) -> bool:
+        return self.path.parent.resolve() == BUNDLE_DIR.resolve()
 
     @property
     def config_path(self) -> Path:
@@ -148,15 +157,44 @@ def _bundle_hash(spec: dict) -> str:
     return _sha(json.dumps(payload, sort_keys=True).encode())[:16]
 
 
+USER_DIR = Path("benchmarks")  # custom benchmarks, relative to the working directory
+
+
+def search_path() -> list[Path]:
+    """Where bundles are looked up by name: the package, ./benchmarks, then each folder on AGML_BENCH_PATH."""
+    extra = [Path(p) for p in os.environ.get("AGML_BENCH_PATH", "").split(os.pathsep) if p]
+    out = []
+    for d in [BUNDLE_DIR, USER_DIR, *extra]:
+        if d.is_dir() and d.resolve() not in {x.resolve() for x in out}:
+            out.append(d)
+    return out
+
+
 def list_bundles() -> list[str]:
-    return sorted(p.name for p in BUNDLE_DIR.iterdir() if (p / "bundle.yaml").exists()) if BUNDLE_DIR.is_dir() else []
+    seen: list[str] = []
+    for d in search_path():
+        seen += [p.name for p in sorted(d.iterdir()) if (p / "bundle.yaml").exists() and p.name not in seen]
+    return seen
+
+
+def find(name: str) -> Path | None:
+    """A bundle folder by name (first match on the search path) or by path."""
+    p = Path(name)
+    if (p / "bundle.yaml").exists() and (os.sep in name or "/" in name or not (BUNDLE_DIR / name).exists()):
+        return p.resolve()
+    for d in search_path():
+        if (d / name / "bundle.yaml").exists():
+            return (d / name).resolve()
+    return None
 
 
 def load(name: str) -> Bundle:
-    p = BUNDLE_DIR / name
-    if not (p / "bundle.yaml").exists():
-        raise KeyError(f"unknown benchmark {name!r}; available: {', '.join(list_bundles()) or 'none'}")
-    return Bundle(name, p, yaml.safe_load((p / "bundle.yaml").read_text()))
+    p = find(name)
+    if p is None:
+        raise KeyError(f"unknown benchmark {name!r}; available: {', '.join(list_bundles()) or 'none'} "
+                       f"(custom benchmarks: ./benchmarks, AGML_BENCH_PATH, or a path)")
+    spec = yaml.safe_load((p / "bundle.yaml").read_text())
+    return Bundle(spec["name"], p, spec)
 
 
 def freeze(name: str, items_path: Path, description: str, manifest_dir: Path | None = None, config_path: Path | None = None,
@@ -165,12 +203,8 @@ def freeze(name: str, items_path: Path, description: str, manifest_dir: Path | N
 
     Items are stored exactly as given (image paths made relative to the data dir). Only datasets with at least one
     item are included; a manifest that yields no items (e.g. no usable segmentation classes) is left out."""
-    from datetime import datetime, timezone
-
     from agml_bench.catalog import load_catalog
     from agml_bench.config import DEFAULT_CONFIG, MANIFEST_DIR
-    from agml_bench.eval.resources import models
-    from agml_bench.pipeline import TASK_DIRS
 
     manifest_dir, config_path = Path(manifest_dir or MANIFEST_DIR), Path(config_path or DEFAULT_CONFIG)
     catalog = catalog or load_catalog()
@@ -195,10 +229,26 @@ def freeze(name: str, items_path: Path, description: str, manifest_dir: Path | N
     if missing:
         raise ValueError(f"items from datasets without a manifest: {sorted(missing)[:5]}")
 
+    return write_bundle(out, name, description, items, manifests, config_path.read_bytes(), judge_model)
+
+
+def write_bundle(out: Path, name: str, description: str, items: list[dict], manifests: dict, config: bytes,
+                 judge_model: str | None = None, extra_files: dict[str, bytes] | None = None,
+                 extra_spec: dict | None = None) -> Bundle:
+    """Write a bundle folder: items (image paths relative to the data dir), manifests, config, counts and hash."""
+    from datetime import datetime, timezone
+
+    from agml_bench.eval.resources import models
+    from agml_bench.pipeline import TASK_DIRS
+
+    if out.exists():
+        raise FileExistsError(f"{out} exists: a frozen benchmark is never overwritten; freeze a new name")
     out.mkdir(parents=True)
     _write_gz(out / "items.jsonl.gz", "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in items))
     _write_gz(out / "manifests.json.gz", json.dumps(manifests, ensure_ascii=False, sort_keys=True, default=str))
-    (out / "config.yaml").write_bytes(config_path.read_bytes())
+    (out / "config.yaml").write_bytes(config)
+    for fname, data in (extra_files or {}).items():
+        (out / fname).write_bytes(data)
     counts: dict = {}
     for r in items:
         k = f"{r['task']}/{r['format'] if r['task'] != 'image_text_to_text' else r['qa_format']}"
@@ -209,15 +259,17 @@ def freeze(name: str, items_path: Path, description: str, manifest_dir: Path | N
     spec = {
         "name": name, "description": description,
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **(extra_spec or {}),
         "datasets": {"total": len(manifests), **dict(sorted(by_task.items()))},
         "images": sum(len(m["samples"]) for m in manifests.values()),
         "items": {"total": len(items), **dict(sorted(counts.items()))},
         "judge": {"model": judge_model or models()["judge"], "prompt_sha": judge_prompt_sha()},
-        "files": {f: _sha((out / f).read_bytes()) for f in ("items.jsonl.gz", "manifests.json.gz", "config.yaml")},
+        "files": {f: _sha((out / f).read_bytes())
+                  for f in ("items.jsonl.gz", "manifests.json.gz", "config.yaml", *sorted(extra_files or {}))},
     }
     spec["hash"] = _bundle_hash(spec)
     (out / "bundle.yaml").write_text(yaml.safe_dump(spec, sort_keys=False, allow_unicode=True))
-    return load(name)
+    return Bundle(name, out, spec)
 
 
 # ---------------------------------------------------------------- local data

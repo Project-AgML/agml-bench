@@ -14,7 +14,7 @@ import typer
 app = typer.Typer(no_args_is_help=True, help="Benchmark models on base-data.")
 
 DataDirOpt = typer.Option(..., "--data-dir", help="Data dir with base-data/.")
-BenchOpt = typer.Option("agml-full-v1", "--benchmark", help="Frozen benchmark (agml-bench bench list); 'none': items built from the base-data in --data-dir.")
+BenchOpt = typer.Option("agml-full-v1", "--benchmark", help="Frozen benchmark: a name (agml-bench bench list) or a bundle folder; 'none': items built from the base-data in --data-dir.")
 TaskOpt = typer.Option(None, "--task", help="classification | detection | segmentation | image_text_to_text")
 FormatOpt = typer.Option(None, "--format", help="mcqa_within | mcqa_across | oeq | grounding | native | multiple_choice (ITT)")
 ModelsFileOpt = typer.Option(None, "--models-file", help="YAML of extra/overriding models (models.yaml layout).")

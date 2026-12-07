@@ -27,13 +27,19 @@ def _read_jsonl(p: Path) -> list[dict]:
     return [json.loads(l) for l in open(p) if l.strip()] if p.exists() else []
 
 
-def _bundle(name: str | None):
+def _bundle(name: str | None, path: str | None = None):
+    """A benchmark by name (built-in, ./benchmarks, AGML_BENCH_PATH), else at the path the run recorded."""
     from agml_bench import bench
 
-    try:
-        return bench.load(name) if name else None
-    except KeyError:
-        return None
+    for key in (name, path):
+        try:
+            if key:
+                b = bench.load(key)
+                if b.name == name:
+                    return b
+        except KeyError:
+            pass
+    return None
 
 
 def comparability(run: dict, records: list[dict]) -> list[str]:
@@ -44,9 +50,9 @@ def comparability(run: dict, records: list[dict]) -> list[str]:
     if not bm:
         return ["no frozen benchmark (--benchmark none): items built from the local data"]
     why = []
-    b = _bundle(bm["name"])
+    b = _bundle(bm["name"], bm.get("path"))
     if b is None:
-        why.append(f"benchmark {bm['name']} is not installed")
+        why.append(f"benchmark {bm['name']} not found (built-in, ./benchmarks, AGML_BENCH_PATH or its recorded path)")
     elif b.hash != bm["hash"]:
         why.append(f"benchmark hash {bm['hash']} differs from the installed {bm['name']} ({b.hash})")
     if bm.get("variant"):
@@ -74,7 +80,7 @@ def manifest(run_dir, records: list[dict] | None = None) -> dict | None:
     records = records if records is not None else _read_jsonl(run_dir / "predictions.jsonl")
     args = run.get("benchmark", {})
     bm = args.get("benchmark")
-    b = _bundle(bm["name"]) if bm else None
+    b = _bundle(bm["name"], bm.get("path")) if bm else None
     skipped = json.loads((run_dir / "skipped.json").read_text()) if (run_dir / "skipped.json").exists() else []
     answered = {r["item_id"] for r in records if not r.get("error")}
     cov = {"items": run.get("n_items"), "answered": len(answered),
@@ -162,7 +168,7 @@ def check_run(run_dir) -> dict:
         errors.append(f"{n} predictions missing or with a wrong type for '{k}'")
 
     bm = run.get("benchmark", {}).get("benchmark")
-    b = _bundle(bm["name"]) if bm else None
+    b = _bundle(bm["name"], bm.get("path")) if bm else None
     if bm and b and not bm.get("variant"):
         diff = _items_match_bundle(items, b)
         if diff:

@@ -221,7 +221,7 @@ bench_app = typer.Typer(no_args_is_help=True)
 data_app = typer.Typer(no_args_is_help=True)
 app.add_typer(bench_app, name="bench", help="Frozen, named benchmark versions (e.g. agml-full-v1).")
 app.add_typer(data_app, name="data", help="Download and check a benchmark's images.")
-BenchArg = typer.Argument("agml-full-v1", help="Benchmark name (agml-bench bench list).")
+BenchArg = typer.Argument("agml-full-v1", help="Benchmark name (agml-bench bench list) or bundle folder.")
 
 
 def _bundle(name: str):
@@ -241,8 +241,9 @@ def bench_list():
 
     for n in bench.list_bundles():
         b = bench.load(n)
+        where = "built-in" if b.builtin else str(b.path)
         typer.echo(f"{n:<20} {b.spec['datasets']['total']:>4} datasets  {b.spec['items']['total']:>6} items  "
-                   f"hash {b.hash}  {b.spec['description']}")
+                   f"hash {b.hash}  {b.spec['description']}  [{where}]")
 
 
 @bench_app.command("show")
@@ -270,6 +271,27 @@ def bench_freeze(
 
     b = bench.freeze(name, items, description, config_path=config)
     typer.echo(f"{b.path}  hash {b.hash}  {b.spec['items']['total']} items, {b.spec['datasets']['total']} datasets")
+
+
+@bench_app.command("create")
+def bench_create(
+    spec: Path = typer.Argument(..., exists=True, dir_okay=False, help="Spec YAML (see agml_bench/custom.py or the README)."),
+    data_dir: Path = typer.Option(None, "--data-dir", help="Where the samples are downloaded (one per custom benchmark)."),
+    out: Path = typer.Option(None, "--out", help="Folder for the bundle (default ./benchmarks)."),
+    timeout: int = typer.Option(None, "--timeout", help="Seconds per dataset."),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace other samples of the same datasets in --data-dir."),
+):
+    """Create a custom benchmark: sample chosen datasets your way, or take a subset of a benchmark's items."""
+    from agml_bench.custom import SpecError, create
+
+    try:
+        b = create(spec, data_dir, out, timeout, overwrite, echo=typer.echo)
+    except (SpecError, FileExistsError, RuntimeError) as e:
+        typer.echo(str(e))
+        raise typer.Exit(1)
+    typer.echo(f"{b.path}  hash {b.hash}  {b.spec['items']['total']} items, {b.spec['datasets']['total']} datasets, "
+               f"{b.spec['images']} images")
+    typer.echo(f"agml-bench eval run --benchmark {b.name} --data-dir {data_dir or '<data dir with ' + b.spec['base']['name'] + '>'} ...")
 
 
 @bench_app.command("repin")
@@ -329,7 +351,7 @@ def data_pull(
     if not todo:
         return
     res = pipeline.run_many(cfg, str(b.config_path), todo, Path(data_dir).resolve(),
-                            timeout or cfg["download"]["timeout_s"], True, bundle=name)
+                            timeout or cfg["download"]["timeout_s"], True, bundle=str(b.path))
     typer.echo(f"\n{len(res['ok'])} downloaded, {len(res['failed'])} failed in {fmt_duration(res['seconds'])}")
     _print_failures(data_dir, res["failed"])
     if res.get("log"):

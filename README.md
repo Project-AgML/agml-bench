@@ -163,6 +163,18 @@ uv run agml-bench data status agml-full-v1 --data-dir $DATA
 uv run agml-bench data verify agml-full-v1 --data-dir $DATA
 ```
 
+### Custom benchmarks
+
+```bash
+uv run agml-bench bench create examples/custom_benchmark.yaml --data-dir data/wheat-200
+uv run agml-bench bench create examples/subset_benchmark.yaml
+uv run agml-bench eval run --benchmark wheat-200-v1 --data-dir data/wheat-200 --model my-org/My-VLM --judge
+uv run agml-bench data pull benchmarks/wheat-200-v1 --data-dir data/wheat-200
+AGML_BENCH_PATH=/shared/benchmarks uv run agml-bench bench list
+```
+
+Spec fields: [src/agml_bench/custom.py](src/agml_bench/custom.py).
+
 ## Baselines
 
 ```bash

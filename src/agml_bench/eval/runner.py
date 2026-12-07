@@ -102,6 +102,8 @@ class Benchmark:
             b = load(bench)
             standard = seed == 0 and (mcqa is None or mcqa == MCQAOptions())
             self.args["benchmark"] = {"name": b.name, "hash": b.hash, "variant": None if standard else "ablation"}
+            if not b.builtin:
+                self.args["benchmark"]["path"] = str(b.path)
             if standard:
                 items, self.skipped = b.items(self.data_dir, tasks, formats, only, limit_per_dataset, seed)
             else:
