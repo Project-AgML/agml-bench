@@ -95,12 +95,21 @@ def _cut(samples: list[dict], seed: int, limit: int | None) -> list[dict]:
 
 class AcrossPool:
     """Class labels from every classification dataset in the data dir, grouped by ag-task bucket.
-    Built from the whole data dir so options do not depend on --only filters."""
+    Built from the whole data dir so options do not depend on --only filters.
 
-    def __init__(self, data_dir: Path):
+    `bundle`: take the labels of the bundle's classification datasets from its manifests instead, plus those of
+    data-dir datasets the bundle lacks, so a custom benchmark's distractors do not depend on what else is downloaded."""
+
+    def __init__(self, data_dir: Path, bundle=None):
         self.by_bucket: dict[str, list[tuple[str, str]]] = {}
-        for d in dataset_dirs(data_dir, "classification"):
-            meta, samples = _read(d)
+        sources = []
+        if bundle is not None:
+            for name, m in sorted(bundle.manifests.items()):
+                if m["task"] == "image_classification":
+                    sources.append(({"name": name, "catalog": m["catalog"]}, [s["ann"] for s in m["samples"]]))
+        have = {m["name"] for m, _ in sources}
+        sources += [x for d in dataset_dirs(data_dir, "classification") if (x := _read(d))[0]["name"] not in have]
+        for meta, samples in sources:
             for c in _classes(meta, samples):
                 b = agtask.class_bucket(meta["name"], meta["catalog"], c)
                 self.by_bucket.setdefault(b, []).append((meta["name"], c))
@@ -319,10 +328,10 @@ def _itt(s, meta, seed: int = 0, opt: MCQAOptions = MCQAOptions()) -> EvalItem:
 
 
 def build_items(data_dir: Path, tasks=None, formats=None, only: str | None = None, limit_per_dataset: int | None = None,
-                seed: int = 0, mcqa: MCQAOptions | None = None) -> tuple[list[EvalItem], list[dict]]:
+                seed: int = 0, mcqa: MCQAOptions | None = None, pool: AcrossPool | None = None) -> tuple[list[EvalItem], list[dict]]:
     """Items for the selected tasks/formats, plus a list of skipped datasets with reasons."""
     tasks = tasks or TASKS
-    items, skipped, pool = [], [], None
+    items, skipped = [], []
     for task in tasks:
         fmts = [f for f in FORMATS[task] if not formats or f in formats]
         if not fmts:

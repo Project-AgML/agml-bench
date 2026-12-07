@@ -1,0 +1,14 @@
+# agml-bench bench create examples/custom_benchmark.yaml --data-dir data/wheat-200
+name: wheat-200-v1
+description: 200 wheat_head_counting images outside agml-full-v1
+base: agml-full-v1
+seed: 0
+exclude: [agml-full-v1]
+datasets:
+  wheat_head_counting: {n_images: 200, splits: [train]}
+  # bean_disease_uganda: {samples_per_class: 20}
+  # tomato_leaf_disease: {sample_ids: tomato_ids.txt}
+  # some_dataset: {all: true, revision: latest}
+# match: {task: [classification], only: "^bean"}
+# defaults: {samples_per_class: 10}
+# formats: [mcqa_within, oeq, grounding]

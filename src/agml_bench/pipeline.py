@@ -73,6 +73,11 @@ def read_meta(data_dir: Path, entry: dict) -> dict | None:
     return json.loads(p.read_text()) if p.exists() else None
 
 
+def read_samples(data_dir: Path, entry: dict) -> list[dict]:
+    with open(dataset_dir(data_dir, entry) / "samples.jsonl") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
 def status_of(cfg: dict, data_dir: Path, entry: dict) -> str:
     if not entry["eligible"]:
         return "excluded"
@@ -91,8 +96,10 @@ def status_of(cfg: dict, data_dir: Path, entry: dict) -> str:
 # ---------------------------------------------------------------- worker (runs in a subprocess)
 
 def run_dataset(cfg: dict, entry: dict, data_dir: Path, from_manifest: bool, manifest: dict | None = None,
-                bundle: dict | None = None) -> dict:
-    """`manifest` (with `bundle`): download exactly these samples for a frozen benchmark; manifests/ is not touched."""
+                bundle: dict | None = None, custom: dict | None = None) -> dict:
+    """`manifest` (with `bundle`): download exactly these samples for a frozen benchmark; manifests/ is not touched.
+    `custom` (with `bundle`): select samples with a custom benchmark's rules (agml-bench bench create), see
+    select_custom; manifests/ is not touched."""
     from agml_bench import build
     from agml_bench.hub import Repo
     from agml_bench.progress import log
@@ -101,12 +108,13 @@ def run_dataset(cfg: dict, entry: dict, data_dir: Path, from_manifest: bool, man
     name, task = entry["name"], entry["task"]
     s_cfg = cfg["sampling"]
     ov = cfg.get("overrides", {}).get(name, {})
-    rng = rng_for(s_cfg["seed"], name)
+    rng = rng_for(custom["seed"] if custom else s_cfg["seed"], name)
     t0 = time.time()
 
     if manifest is None and from_manifest:
         manifest = json.loads(manifest_path(entry).read_text())
-    repo = Repo(entry["hf_repo"], revision=manifest["hf_sha"] if manifest else entry.get("hf_sha"))
+    revision = manifest["hf_sha"] if manifest else custom["revision"] if custom else entry.get("hf_sha")
+    repo = Repo(entry["hf_repo"], revision=revision)
 
     if manifest:
         log(f"using manifest ({len(manifest['samples'])} samples, revision {manifest['hf_sha'][:7]})")
@@ -119,7 +127,9 @@ def run_dataset(cfg: dict, entry: dict, data_dir: Path, from_manifest: bool, man
 
         n, sp = s_cfg["samples_per_class"], s_cfg["split_priority"]
         strata_keys = None
-        if task == "image_classification":
+        if custom:
+            recs, idx, strata_keys = select_custom(recs, name, task, custom, cfg, rng)
+        elif task == "image_classification":
             idx = select_per_class(recs, n, rng, sp)
         elif task in ("object_detection", "semantic_segmentation"):
             idx = select_greedy_cover(recs, n, rng, sp)
@@ -148,6 +158,8 @@ def run_dataset(cfg: dict, entry: dict, data_dir: Path, from_manifest: bool, man
     }
     if bundle:
         meta["benchmark"] = bundle
+    if custom:
+        meta["custom"] = custom["select"]
     (tmp / "meta.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False, default=str))
     # Manifest first: a dataset only counts as done once meta.json appears via the rename.
     if not bundle:
@@ -157,6 +169,67 @@ def run_dataset(cfg: dict, entry: dict, data_dir: Path, from_manifest: bool, man
 
     failure_path(data_dir, name).unlink(missing_ok=True)
     return meta
+
+
+def select_custom(recs: list[dict], name: str, task: str, custom: dict, cfg: dict, rng) -> tuple[list[dict], list[int], list | None]:
+    """Samples for a custom benchmark. `custom["select"]` (one dataset's rules from a bench create spec):
+
+        splits: [test, ...]       only rows from these splits
+        split_priority: [...]     preferred splits first (default: the config's)
+        then one of
+          sample_ids: [...]       exactly these samples (ids as in samples.jsonl / manifests)
+          all: true               every row (segmentation indexes at most sampling.seg_max_index_rows rows)
+          n_images: N             N rows at random (preferred splits first)
+          samples_per_class: N    the benchmark's own rule with N (classification: N per class; detection and
+                                  segmentation: every class in >= N images; image-text: per_stratum)
+        (none of them: the base benchmark's rule and N)
+
+    `custom["exclude"]`: refs never picked (e.g. every sample of agml-full-v1). Returns (records, chosen indices,
+    strata keys)."""
+    from agml_bench import build
+    from agml_bench.progress import log
+    from agml_bench.sampling import priority_order, select_greedy_cover, select_itt, select_per_class
+
+    sel, s_cfg = custom["select"], cfg["sampling"]
+    n0 = len(recs)
+    if sel.get("splits"):
+        splits = set(sel["splits"])
+        have = sorted({str(r["ref"].get("split")) for r in recs})
+        recs = [r for r in recs if r["ref"].get("split") in splits]
+        if not recs:
+            raise build.Unsupported(f"no rows in splits {sorted(splits)}; this repo has: {', '.join(have)}")
+    if custom.get("exclude"):
+        ex = set(custom["exclude"])
+        recs = [r for r in recs if _ref_key(r["ref"]) not in ex]
+    if len(recs) < n0:
+        log(f"{len(recs):,} of {n0:,} rows left after the split filter and exclusions")
+    if not recs:
+        raise build.Unsupported("no rows left after exclusions")
+    sp = sel.get("split_priority") or s_cfg["split_priority"]
+    strata_keys = None
+    if sel.get("sample_ids"):
+        want = set(sel["sample_ids"])
+        idx = [i for i, r in enumerate(recs) if build.sample_id(name, r["ref"]) in want]
+        found = {build.sample_id(name, recs[i]["ref"]) for i in idx}
+        if want - found:
+            raise build.Unsupported(f"{len(want - found)} sample ids not found among the remaining rows, "
+                                    f"e.g. {sorted(want - found)[:3]}")
+    elif sel.get("all"):
+        idx = list(range(len(recs)))
+    elif sel.get("n_images"):
+        idx = sorted(priority_order(recs, rng, sp)[:int(sel["n_images"])])
+    else:
+        n = int(sel.get("samples_per_class") or s_cfg["samples_per_class"])
+        if task == "image_classification":
+            idx = select_per_class(recs, n, rng, sp)
+        elif task in ("object_detection", "semantic_segmentation"):
+            idx = select_greedy_cover(recs, n, rng, sp)
+        else:
+            itt = {**s_cfg["itt"], **({"per_stratum": n} if sel.get("samples_per_class") else {}), **sel.get("itt", {})}
+            idx, strata_keys = select_itt(recs, itt, rng, sp, cfg.get("overrides", {}).get(name, {}).get("strata"))
+    if not idx:
+        raise build.Unsupported("selection is empty")
+    return recs, idx, strata_keys
 
 
 def index_dataset(cfg: dict, entry: dict, repo, rng) -> tuple[list[dict], dict]:
@@ -275,6 +348,11 @@ def _strata_counts(recs: list[dict], keys: list[str]) -> dict:
 def write_manifest(entry: dict, meta: dict, samples: list[dict], path: Path | None = None, extra: dict | None = None) -> None:
     p = path or manifest_path(entry)
     p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({**manifest_dict(meta, samples), **(extra or {})}, indent=1, ensure_ascii=False, default=str))
+
+
+def manifest_dict(meta: dict, samples: list[dict]) -> dict:
+    """What a manifest records of a sampled dataset: revision, layout info, and per sample its source row and labels."""
     slim = []
     for s in samples:
         ann = {k: s[k] for k in ("label", "objects", "classes_present") if k in s}
@@ -282,11 +360,9 @@ def write_manifest(entry: dict, meta: dict, samples: list[dict], path: Path | No
             ann["objects"] = [{"label": o["label"], "bbox_raw": o["bbox_raw"]} for o in ann["objects"]]
         slim.append({"sample_id": s["sample_id"], "ref": s["ref"], "keys": s.get("keys", []), "ann": ann,
                      "strata": s.get("strata", {})})
-    p.write_text(json.dumps({
-        "name": meta["name"], "task": meta["task"], "hf_repo": meta["hf_repo"], "hf_sha": meta["hf_sha"],
-        "sampling_hash": meta["sampling_hash"], "created": meta["created"], "info": meta["info"],
-        "strata_keys": meta["strata_keys"], "samples": slim, **(extra or {}),
-    }, indent=1, ensure_ascii=False, default=str))
+    return {"name": meta["name"], "task": meta["task"], "hf_repo": meta["hf_repo"], "hf_sha": meta["hf_sha"],
+            "sampling_hash": meta["sampling_hash"], "created": meta["created"], "info": meta["info"],
+            "strata_keys": meta["strata_keys"], "samples": slim}
 
 
 def worker_main(argv: list[str]) -> int:
@@ -301,7 +377,12 @@ def worker_main(argv: list[str]) -> int:
     data_dir = Path(data_dir)
     repo, revision = None, None
     try:
-        if "--bundle" in argv:
+        if "--custom" in argv:
+            job = json.loads(Path(argv[argv.index("--custom") + 1]).read_text())
+            repo, revision = job["entry"]["hf_repo"], job["revision"]
+            meta = run_dataset(cfg, job["entry"], data_dir, False, bundle={"name": job["benchmark"], "custom": True},
+                               custom=job)
+        elif "--bundle" in argv:
             from agml_bench.bench import load
 
             b = load(argv[argv.index("--bundle") + 1])
@@ -348,7 +429,7 @@ def record_failure(data_dir: Path, name: str, reason: str, tb: str = "", train: 
 # ---------------------------------------------------------------- orchestrator
 
 def run_many(cfg: dict, config_path: str, entries: list[dict], data_dir: Path, timeout: int, from_manifest: bool,
-             train: bool = False, bundle: str | None = None) -> dict:
+             train: bool = False, bundle: str | None = None, custom_dir: Path | None = None) -> dict:
     """One subprocess per dataset. In a terminal: a progress bar and one line per dataset, with each dataset's
     detailed output appended to <data_dir>/_logs/<command>.log. Otherwise (a log file, a batch job): every line."""
     from contextlib import nullcontext
@@ -358,7 +439,7 @@ def run_many(cfg: dict, config_path: str, entries: list[dict], data_dir: Path, t
     results = {"ok": [], "failed": []}
     t_start = time.time()
     tty = sys.stdout.isatty() and os.environ.get("AGML_BENCH_PLAIN") != "1"
-    log_path = Path(data_dir) / "_logs" / f"{'pull' if bundle else 'sample-train' if train else 'sample'}.log"
+    log_path = Path(data_dir) / "_logs" / f"{'create' if custom_dir else 'pull' if bundle else 'sample-train' if train else 'sample'}.log"
     bar = None
     if tty:
         from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
@@ -379,7 +460,8 @@ def run_many(cfg: dict, config_path: str, entries: list[dict], data_dir: Path, t
                     timing += f", ETA {fmt_duration(elapsed / (i - 1) * (len(entries) - i + 1))}"
                 print(f"[{i}/{len(entries)}] {name} ({e['task']})  [{timing}]", flush=True)
             t0 = time.time()
-            rc = _run_one(e, data_dir, config_path, timeout, from_manifest, train, bundle, log_path if bar else None)
+            rc = _run_one(e, data_dir, config_path, timeout, from_manifest, train, bundle, log_path if bar else None,
+                          custom_dir / f"{name}.json" if custom_dir else None)
             results["ok" if rc == 0 else "failed"].append(name)
             if bar:
                 if rc == 0:
@@ -398,7 +480,7 @@ def run_many(cfg: dict, config_path: str, entries: list[dict], data_dir: Path, t
 
 
 def _run_one(e: dict, data_dir: Path, config_path: str, timeout: int, from_manifest: bool, train: bool,
-             bundle: str | None, log_path: Path | None) -> int:
+             bundle: str | None, log_path: Path | None, custom: Path | None = None) -> int:
     name = e["name"]
     scratch = scratch_dir(data_dir, name)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -412,6 +494,8 @@ def _run_one(e: dict, data_dir: Path, config_path: str, timeout: int, from_manif
         cmd.append("--train")
     if bundle:
         cmd += ["--bundle", bundle]
+    if custom:
+        cmd += ["--custom", str(custom)]
     log = open(log_path, "a") if log_path else None
     try:
         if log:
